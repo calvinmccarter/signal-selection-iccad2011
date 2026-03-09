@@ -1,0 +1,298 @@
+#pragma once
+
+#include <stdio.h>
+#include <stdlib.h>
+
+#define THREAD_BLOCK_WIDTH 1
+#define BLOCK_SIZE 32
+#define NUM_TYPES 8
+#define Q_SIZE 2000
+
+enum {kASSIGN, kNOT, kAND, kNAND, kOR, kNOR, kXOR, kXNOR};
+
+
+
+__global__ void computeRestorationParallel(
+			int numSignals,
+			int numPIs,
+			int *d_PIs,
+			int numPOs,
+			int *d_POs,	
+			int numFixedZeros,
+			int *d_fixedZeros,
+			int numFixedOnes,
+			int *d_fixedOnes,
+			int numNodes,
+			int *d_nodeList,
+			int numFFs,
+			int *d_PS,
+			int *d_NS,
+			int maxDrivenBlocks,
+			int maxDriverBlocks, 
+			int *d_numDrivenBlocks,
+			int *d_drivenBlocks,
+			int *d_numDriverBlocks,
+			int *d_driverBlocks,
+			block *d_actualData,
+			block *d_restoredDataUpper,
+			block *d_restoredDataLower,
+			int *d_currentTraced,
+			int currentLen,
+			int *d_restoredCount
+		)
+{
+	
+	int u=blockIdx.x;
+	int v=threadIdx.x;
+	int i,j;
+
+	int INVALID_SIG = numSignals + 1; //constant
+	int actionSignal; 
+	
+	block restoredAllTypesUpper[8];//we calc all these for left, right, and out separately
+	block restoredAllTypesLower[8];//then we assign to d_restoredData
+	
+	
+	__shared__ block leftUpper;
+	__shared__ block leftLower;
+	__shared__ block rightUpper;
+	__shared__ block rightLower;
+	__shared__ block outUpper;
+	__shared__ block outLower;
+	__shared__ int leftSigNum;
+	__shared__ int rightSigNum;
+	__shared__ int outSigNum;
+	__shared__ int searchQ[Q_SIZE];
+	__shared__ unsigned int headQ;
+	__shared__ unsigned int fillCount;
+	
+	int blockNum; 
+	block a0,a1,b0,b1,z0,z1;
+	block shiftedLower, shiftedUpper;
+	block hasChanged;
+
+	int blockOut, blockType;  // needed for backward propagation
+	int readLocFF, writtenLocFF; //signal IDs, not ff IDs
+
+	int outSigType, outSigLeft, outSigRight; // needed for backward propagation
+
+	//for final counting purposes
+	unsigned int sumKnown = 0;
+	block restoredXNOR;
+	unsigned int curBit;
+	
+	if(v==0) { // in thread 0 only
+		headQ = 0;
+		fillCount = 0;
+		//feed in the traced values
+		for(i=0;i<currentLen;i++) {				
+			j=d_currentTraced[u*numFFs+i];//correct- j is a PS signal
+			d_restoredDataUpper[u*numSignals + j] = d_actualData[j];
+			d_restoredDataLower[u*numSignals + j] = d_actualData[j];
+			if (fillCount != Q_SIZE) {
+				searchQ[(headQ+fillCount) % Q_SIZE] = j;
+				fillCount++;
+			}	
+		}
+
+		//feed in the fixed zeros kAND ones
+		for(i=0;i<numFixedZeros;i++) {
+			j=d_fixedZeros[i];
+			d_restoredDataUpper[u*numSignals + j] = (block)0;
+			d_restoredDataLower[u*numSignals + j] = (block)0;
+			if (fillCount != Q_SIZE) {
+				searchQ[(headQ+fillCount) % Q_SIZE] = j;
+				fillCount++;
+			}
+		}
+		for(i=0;i<numFixedOnes;i++) {
+			j=d_fixedOnes[i];
+			d_restoredDataUpper[u*numSignals + j] = (block)0xffffffff;
+			d_restoredDataLower[u*numSignals + j] = (block)0xffffffff;
+			if (fillCount != Q_SIZE) {
+				searchQ[(headQ+fillCount) % Q_SIZE] = j;
+				fillCount++;
+			}
+		}
+		
+		int qq;
+		for (qq=0; qq<1000; qq++) {
+		//while (fillCount != 0) {
+			actionSignal = searchQ[(headQ + v) % Q_SIZE];
+			headQ = (headQ + 1) % Q_SIZE;
+			fillCount--;
+			
+				
+			// ****************************************BACKWARD PROPAGATE**********************************
+			leftSigNum = INVALID_SIG;
+			rightSigNum = INVALID_SIG;
+			if (d_numDriverBlocks[actionSignal] > 0) {
+				blockNum = d_driverBlocks[maxDriverBlocks * actionSignal];
+				if (blockNum < 0) { //ff			
+					readLocFF = d_PS[-1*blockNum - 1];
+					writtenLocFF = d_NS[-1*blockNum - 1];
+					leftSigNum = writtenLocFF;
+					rightSigNum = INVALID_SIG;
+					z0=d_restoredDataLower[u*numSignals + writtenLocFF];
+					z1=d_restoredDataUpper[u*numSignals + writtenLocFF];
+					shiftedLower = d_restoredDataLower[u*numSignals + readLocFF]>>1;
+					shiftedUpper = d_restoredDataUpper[u*numSignals + readLocFF]>>1;
+					leftLower = (~(z0^z1) & z0) | ((z0^z1) & (shiftedLower | (z0 & ((block)0x1 << (BLOCK_SIZE-1))))); 
+					leftUpper=(~(z0^z1) & z0) | ((z0^z1) & (shiftedUpper | (z1 & ((block)0x1 << (BLOCK_SIZE-1))))); 
+				} else if (blockNum >= 0) { //gate
+					leftSigNum = d_nodeList[blockNum*4 + 0];	//like writtenLoc0			
+					rightSigNum = d_nodeList[blockNum*4 + 1];
+					blockOut = d_nodeList[blockNum*4 + 2];
+					blockType = d_nodeList[blockNum*4 + 3];
+					a0 = d_restoredDataLower[u*numSignals + leftSigNum];
+					a1 = d_restoredDataUpper[u*numSignals + leftSigNum];
+					b0 = 0;
+					b1 = 0;
+					if (rightSigNum >= 0) {
+						b0 = d_restoredDataLower[u*numSignals + rightSigNum];
+						b1 = d_restoredDataUpper[u*numSignals + rightSigNum];			
+					} else {
+						rightSigNum = INVALID_SIG;
+					}
+					z0 = d_restoredDataLower[u*numSignals + blockOut];
+					z1 = d_restoredDataUpper[u*numSignals + blockOut];
+					
+					//for left:
+					restoredAllTypesLower[kASSIGN]=(~(a0^a1) & a0) | ((a0^a1) & z0);
+					restoredAllTypesUpper[kASSIGN]=(~(a0^a1) & a1) | ((a0^a1) & z1);
+					restoredAllTypesLower[kNOT]=(~(a0^a1) & a0) | ((a0^a1) & ~z0);
+					restoredAllTypesUpper[kNOT]=(~(a0^a1) & a1) | ((a0^a1) & ~z1);
+					restoredAllTypesLower[kAND]=(~(a0^a1) & a0) | ((a0^a1) & (z0 & z1));
+					restoredAllTypesUpper[kAND]=(~(a0^a1) & a1) | ((a0^a1) & (~b0 | ~b1 | z0 | z1));
+					restoredAllTypesLower[kNAND]=(~(a0^a1) & a0) | ((a0^a1) & ~(z0 | z1));
+					restoredAllTypesUpper[kNAND]=(~(a0^a1) & a1) | ((a0^a1) & ~(z0 & z1 & b0 & b1));
+					restoredAllTypesLower[kOR]=(~(a0^a1) & a0) | ((a0^a1) & (z0 & z1 & ~b0 & ~b1)); 
+					restoredAllTypesUpper[kOR]=(~(a0^a1) & a1) | ((a0^a1) & (z0 | z1));
+					restoredAllTypesLower[kNOR]=(~(a0^a1) & a0) | ((a0^a1) & ~(z0 | z1 | b0 | b1));
+					restoredAllTypesUpper[kNOR]=(~(a0^a1) & a1) | ((a0^a1) & ~(z0 & z1));
+					restoredAllTypesLower[kXOR]=(~(a0^a1) & a0) | ((a0^a1) & ((~b0 & z0) | (b1 & ~z0)));
+					restoredAllTypesUpper[kXOR]=(~(a0^a1) & a1) | ((a0^a1) & ((b0 & ~b1) | (~b1 & z1) | (b0 & ~z1)));
+					restoredAllTypesLower[kXNOR]=(~(a0^a1) & a0) | ((a0^a1) & ((~(b0 |z0)) | (b1 & z0)));
+					restoredAllTypesUpper[kXNOR]=(~(a0^a1) & a1) | ((a0^a1) & ((b0 & z1)  | ~(b1 | z1)));
+					leftLower = restoredAllTypesLower[blockType];
+					leftUpper = restoredAllTypesUpper[blockType];
+					
+					//for right:
+					restoredAllTypesLower[kAND]=(~(b0^b1) & b0) | ((b0^b1) & (z0 & z1));
+					restoredAllTypesUpper[kAND]=(~(b0^b1) & b1) | ((b0^b1) & (~a0 | ~a1 | z0 | z1));
+					restoredAllTypesLower[kNAND]=(~(b0^b1) & b0) | ((b0^b1) & ~(z0 | z1));
+					restoredAllTypesUpper[kNAND]=(~(b0^b1) & b1) | ((b0^b1) & ~(z0 & z1 & a0 & a1));
+					restoredAllTypesLower[kOR]=(~(b0^b1) & b0) | ((b0^b1) & (z0 & z1 & ~a0 & ~a1));
+					restoredAllTypesUpper[kOR]=(~(b0^b1) & b1) | ((b0^b1) & (z0 | z1));
+					restoredAllTypesLower[kNOR]=(~(b0^b1) & b0) | ((b0^b1) & ~(z0 | z1 | a0 | a1));
+					restoredAllTypesUpper[kNOR]=(~(b0^b1) & b1) | ((b0^b1) & ~(z0 & z1));	
+					restoredAllTypesLower[kXOR]=(~(b0^b1) & b0) | ((b0^b1) & ((~a0 & z0) | (a1 & ~z0)));
+					restoredAllTypesUpper[kXOR]=(~(b0^b1) & b1) | ((b0^b1) & ((a0 & ~a1) | (~a1 & z1) | (a0 & ~z1)));
+					restoredAllTypesLower[kXNOR]=(~(b0^b1) & b0) | ((b0^b1) & ((~(a0 |z0)) | (a1 & z0))); 
+					restoredAllTypesUpper[kXNOR]=(~(b0^b1) & b1) | ((b0^b1) & ((a0 & z1)  | ~(a1 | z1)));
+					rightLower = restoredAllTypesLower[blockType];
+					rightUpper = restoredAllTypesUpper[blockType];
+				} 
+			}
+			hasChanged = ~(leftLower ^ leftUpper) & (z0 ^ z1); //are z0 and z1 the same for gate and FF?	
+			if (hasChanged == (block)0x0) {
+				leftSigNum = INVALID_SIG;
+			}
+			hasChanged = ~(rightLower ^ rightUpper) & (z0 ^ z1);		
+			if (hasChanged == (block)0x0) {
+				rightSigNum = INVALID_SIG;
+			}
+			if (leftSigNum != INVALID_SIG) {
+				searchQ[(headQ+fillCount) % Q_SIZE] = leftSigNum;
+				fillCount++;
+				d_restoredDataUpper[u*numSignals+leftSigNum] = leftUpper;
+				d_restoredDataLower[u*numSignals+leftSigNum] = leftLower;
+			}
+			if (rightSigNum != INVALID_SIG) {
+				searchQ[(headQ+fillCount) % Q_SIZE] = rightSigNum;
+				fillCount++;
+				d_restoredDataUpper[u*numSignals+rightSigNum] = rightUpper;
+				d_restoredDataLower[u*numSignals+rightSigNum] = rightLower;
+			}
+		
+			
+			// ****************************************FORWARD PROPAGATE**********************************
+			for (int i = 0; i < maxDrivenBlocks; i++) { 
+				outSigNum = INVALID_SIG; 
+				if (i < d_numDrivenBlocks[actionSignal]) {
+					blockNum = d_drivenBlocks[maxDrivenBlocks * actionSignal + i];
+					if (blockNum >= 0) { //gate
+						outSigNum = d_nodeList[blockNum*4 + 2];//Out		(like writtenLoc)
+						outSigLeft = d_nodeList[blockNum*4 + 0];//L
+						outSigRight = d_nodeList[blockNum*4 + 1];//R
+						outSigType = d_nodeList[blockNum*4 + 3];//Type
+						
+						a0=d_restoredDataLower[u*numSignals + outSigLeft];
+						a1=d_restoredDataUpper[u*numSignals + outSigLeft];
+						b0 = 0;
+						b1 = 0;
+						if (outSigRight >= 0) {
+							b0=d_restoredDataLower[u*numSignals + outSigRight];
+							b1=d_restoredDataUpper[u*numSignals + outSigRight];
+						}
+						z0=d_restoredDataLower[u*numSignals + outSigNum];
+						z1=d_restoredDataUpper[u*numSignals + outSigNum]; 
+						
+						restoredAllTypesLower[kASSIGN]=(~(z0^z1) & z0) | ((z0^z1) & a0);
+						restoredAllTypesUpper[kASSIGN]=(~(z0^z1) & z1) | ((z0^z1) & a1);
+						restoredAllTypesLower[kNOT]=(~(z0^z1) & z0) | ((z0^z1) & ~a0);
+						restoredAllTypesUpper[kNOT]=(~(z0^z1) & z1) | ((z0^z1) & ~a1);
+						restoredAllTypesLower[kAND]=(~(z0^z1) & z0) | ((z0^z1) & (a0 & a1 & b0 & b1));
+						restoredAllTypesUpper[kAND]=(~(z0^z1) & z1) | ((z0^z1) & ((a0 | a1) & (b0 | b1)));
+						restoredAllTypesLower[kNAND]=(~(z0^z1) & z0) | ((z0^z1) & ~((a0 | a1) & (b0 | b1)));
+						restoredAllTypesUpper[kNAND]=(~(z0^z1) & z1) | ((z0^z1) & ~(a0 & a1 & b0 & b1));
+						restoredAllTypesLower[kOR]=(~(z0^z1) & z0) | ((z0^z1) & ((a0 & a1) | (b0 & b1))); 
+						restoredAllTypesUpper[kOR]=(~(z0^z1) & z1) | ((z0^z1) & (a0 | a1 | b0 | b1));
+						restoredAllTypesLower[kNOR]=(~(z0^z1) & z0) | ((z0^z1) & ~(a0 | a1 | b0 | b1));
+						restoredAllTypesUpper[kNOR]=(~(z0^z1) & z1) | ((z0^z1) & ~( (a0 & a1) | (b0 & b1) ));
+						restoredAllTypesLower[kXOR]=(~(z0^z1) & z0) | ((z0^z1) & ( (~a0 & b0) | (a1 & ~b0) ));
+						restoredAllTypesUpper[kXOR]=(~(z0^z1) & z1) | ((z0^z1) & ((a0 & ~a1) | (~a1 & b1) | (a0 & ~b1)));
+						restoredAllTypesLower[kXNOR]=(~(z0^z1) & z0) | ((z0^z1) & ((~a0 & ~b0) | (a1 & b0)));
+						restoredAllTypesUpper[kXNOR]=(~(z0^z1) & z1) | ((z0^z1) & ((a0 & b1) | (~a1 & ~b1)));
+						outLower = restoredAllTypesLower[outSigType];
+						outUpper = restoredAllTypesUpper[outSigType];
+					}	else if (blockNum < 0) { //ff
+						readLocFF = d_NS[-1*blockNum - 1];
+						writtenLocFF = d_PS[-1*blockNum - 1];
+						outSigNum = writtenLocFF;
+						z0 = d_restoredDataLower[u*numSignals + writtenLocFF];
+						z1 = d_restoredDataUpper[u*numSignals + writtenLocFF];
+						shiftedLower = d_restoredDataLower[u*numSignals + readLocFF]<<1;
+						shiftedUpper = d_restoredDataUpper[u*numSignals + readLocFF]<<1;
+						outLower = (~(z0^z1) & z0) | ((z0^z1) & (shiftedLower | (z0 & (block)0x1)));
+						outUpper = (~(z0^z1) & z0) | ((z0^z1) & (shiftedUpper | (z1 & (block)0x1)));
+					}
+					hasChanged = ~(outLower ^ outUpper) & (z0 ^ z1);		
+					if (hasChanged == (block)0x0) {
+						outSigNum = INVALID_SIG;
+					}	
+				}
+				if (outSigNum != INVALID_SIG) { 
+					searchQ[(headQ+fillCount) % Q_SIZE] = outSigNum;
+					fillCount++;
+					d_restoredDataUpper[u*numSignals+outSigNum] = outUpper;
+					d_restoredDataLower[u*numSignals+outSigNum] = outLower; 
+				}
+			} //fwd prop
+			
+		} //while fillCount > 0
+		
+		//after restoration is over we have to compute how many non-X's are there in restored data
+		//subtract the number of non-X's fed in to the restored data
+		//d_restoredCount[u]=that number
+		sumKnown = 0;
+		for (int i=0; i<numFFs; i++) {
+			restoredXNOR = ~(d_restoredDataUpper[u*numSignals + d_PS[i]] ^ d_restoredDataLower[u*numSignals + d_PS[i]]);
+			for (int j=0; j<BLOCK_SIZE; j++) {
+				curBit = (unsigned int)((restoredXNOR>>j)&((block)0x1));
+				sumKnown += curBit;
+			}
+		}
+		d_restoredCount[u] = (int)sumKnown;
+	}	// v == 0
+}
